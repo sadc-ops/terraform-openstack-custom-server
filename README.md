@@ -14,7 +14,7 @@ resource "openstack_networking_port_v2" "web" {
 }
 
 module "web" {
-  source = "git::https://github.com/sadc-ops/terraform-openstack-custom-server.git?ref=v1.0.0"
+  source = "git::https://github.com/sadc-ops/terraform-openstack-custom-server.git?ref=v0.2.0"
 
   name         = "web"
   image_source = { image_id = var.image_id }
@@ -55,13 +55,14 @@ Always set `security_group_ids` on the port. A port created without it lands in 
   - `filename`: a name for the part, unique in the list.
   - `content`: the content of the part.
   - `content_type`: defaults to `text/cloud-config`. Use `text/x-shellscript` for a script.
-- **console_password_file**: Absolute path of a file holding the password of an emergency account named `console`, for the OpenStack console. Defaults to empty, which means no account. See "Console account".
+- **console_account**: Whether the vm gets an emergency account named `console`, for the OpenStack console. The module generates its password. Turning it on or off replaces the vm. Defaults to `false`. See "Console account".
 - **power_state**: `active`, `shutoff`, `paused` or `shelved_offloaded`. Defaults to `active`.
 
 ## Outputs
 
 - **id**: ID of the vm.
 - **console_user**: `console` when the account exists, `null` otherwise.
+- **console_password**: Password of the console account, `null` when there is none. Sensitive.
 - **ip**: IPv4 address of the vm on its network port.
 
 # Things to know
@@ -72,33 +73,59 @@ The user data starts with a base part from the module: the hostname, ssh passwor
 
 - a list (`users`, `packages`, `write_files`, `runcmd`...) is appended to the existing one;
 - a map is merged key by key;
-- a plain value that is already set is kept. The first part to set it wins, so no part can turn ssh passwords back on.
+- a plain value that is already set is kept. The first part to set it wins, so no part turns ssh passwords back on by accident.
 
 A part that wants something else can still carry its own `merge_how`, which takes precedence.
 
-## What does not rebuild the vm
+## What replaces the vm, and what does not
 
 What the vm boots from, the keypair and the user data are only read on first boot, and changing them on a vm that exists is destructive. For a new keypair, new user data or another boot volume the provider destroys the vm and creates another one. For a new image it wipes the disk of the existing vm, and the plan shows that as an ordinary update.
 
-So the module ignores later changes to the three of them: a newer image upstream or an edited cloud-init template gives an empty plan. To rebuild on purpose, which does take the new values:
+So the module ignores those changes: a newer image upstream or an edited cloud-init template gives an empty plan. Any replacement does take the new values. To rebuild on purpose:
 
 ```sh
 terraform apply -replace=module.web.openstack_compute_instance_v2.vm
 ```
 
-The port is the caller's, so the new vm keeps its address. A new flavor is not ignored: it resizes the vm in place, with a reboot. Neither are the data volumes: changing `data_volume_ids` replaces the vm, and the plan says so. Nor is the server group: nova only puts a vm in a group when it creates it, so adding, changing or removing `server_group` replaces the vm too.
+The port is the caller's, so the new vm keeps its address.
+
+The rest is not ignored:
+
+- `name`, `metadata`, `power_state` and `flavor_id` update the vm in place. A new flavor is a resize, with a reboot, and a new name leaves the hostname, which is user data;
+- `data_volume_ids`, `server_group` (nova only puts a vm in a group when it creates it), another `network_port`, and `image_source` going from an image to a volume or back replace the vm, and the plan says so. So does turning the console account on or off, or giving it a new password: see "Console account".
 
 ## Console account
 
-When `console_password_file` is set, the base part also creates `console`: bash, a home directory, the password, and `sudo` that asks for it. It is meant for the OpenStack web or serial console, when ssh no longer gets you in.
+When `console_account` is true, the base part also creates `console`: bash, a home directory, a password, and `sudo` that asks for it. It is meant for the OpenStack web or serial console, when ssh no longer gets you in.
 
 It is kept off ssh twice: the base part turns ssh passwords off, and writes `/etc/ssh/sshd_config.d/05-console-user.conf` with `DenyUsers console`. cloud-init writes it before sshd first starts. The name is fixed for that reason: a configurable name could end up denying the image's default user.
 
-Generate the password outside terraform and write it to a file outside the repository. The module takes the path of that file, never the password itself, so the password cannot end up written in a `.tf` or `.tfvars` file. The path must be absolute or start with `~/`, so the file cannot sit next to the `.tf` files either. The password must be 20 to 72 printable ASCII characters: 72 is the most bcrypt takes, and a browser console types through your keyboard layout. A password given instead of a path, a relative path, a missing file and a password outside those limits all fail at plan time.
+The module generates the password: 32 letters and digits, because a browser console types through your keyboard layout. Nothing is chosen, so there is no password to get wrong or to commit. It is kept in the state and nowhere else. Give it an output of your own to read it:
 
-The user data gets a bcrypt hash of the password, never the password, and the password reaches neither the state nor a saved plan. The hash can be read from inside the vm and from the state, and the password behind it gives root through `su console`, so use a long random password, never a chosen one.
+```hcl
+output "console_password" {
+  value     = module.web.console_password
+  sensitive = true
+}
+```
 
-bcrypt picks a new salt on every run, so with a console account the user data is only known at apply. Every plan reads it again ("will be read during apply") and none says "No changes". The vm is not touched, see "What does not rebuild the vm".
+```sh
+terraform output -raw console_password
+```
+
+The OpenStack web console often ignores paste, so the password may have to be typed. KeePassXC can type it for you with Auto-Type. At the time of writing (December 2026) that only works from Windows.
+
+Whoever can read the state can read the password, so keep the state private. If the state is lost, so is the password, and the vm has to be rebuilt to get another one.
+
+The user data gets a bcrypt hash of the password, never the password. The hash can be read from inside the vm, and the password behind it gives root through `su console`. It is generated once and kept, so a plan with nothing to do says "No changes".
+
+The vm only reads its user data on first boot, so a password that changed in the state would never reach it. The module keeps the two together:
+
+- turning `console_account` on or off replaces the vm, and the plan says so;
+- a new password replaces the vm too, which makes this the way to change it: `terraform apply -replace='module.web.random_password.console[0]'`;
+- rebuilding the vm keeps its password.
+
+An apply that fails halfway does not separate them either: the old vm is deleted before anything about its password changes. What terraform cannot see is a password changed by hand on the vm (`passwd`, `chpasswd`): the one in the state then no longer works.
 
 The image has to accept a bcrypt (`$2a$`) hash. Ubuntu and Debian do; log in once on the console of each new image to be sure.
 

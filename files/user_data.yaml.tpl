@@ -4,13 +4,13 @@ hostname: ${hostname}
 ssh_pwauth: false
 users:
   - default
-%{ if console_password != "" }
+%{ if console_hash != null }
   # Emergency account for the OpenStack web or serial console, when ssh no longer works.
   # sudo asks for its password.
   - name: ${console_user}
     gecos: console-only emergency access
     lock_passwd: false
-    passwd: "${bcrypt(console_password)}"
+    passwd: "${console_hash}"
     shell: /bin/bash
     sudo: "ALL=(ALL) ALL"
 

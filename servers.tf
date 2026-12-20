@@ -3,10 +3,6 @@ locals {
   # image's default user would lock the admin out.
   console_user = "console"
 
-  # Whether a file is given is not a secret.
-  console_enabled  = nonsensitive(var.console_password_file != "")
-  console_password = local.console_enabled ? trimspace(file(pathexpand(var.console_password_file))) : ""
-
   # What the vm boots from comes first, then the data volumes.
   block_devices = concat(
     # Once a vm has block devices, the provider only sends the image when it is one of them,
@@ -36,20 +32,40 @@ locals {
   )
 }
 
+# Letters and digits only: a browser console types through the keyboard layout.
+resource "random_password" "console" {
+  count = var.console_account ? 1 : 0
+
+  length  = 32
+  special = false
+
+  # Generated once. Without this, editing the two lines above would give every vm that
+  # exists a new password, and with it a rebuild (below).
+  lifecycle {
+    ignore_changes = all
+  }
+}
+
+# The vm ignores new user data, so a new hash would never reach it, and the password in the
+# state would no longer be the vm's. The vm is replaced when this is (replace_triggered_by).
+# It stands between the two because creating or destroying the password would not trigger
+# anything: only a change does, and turning the account on or off replaces this one.
+# triggers_replace, not input: input is echoed in output, which prints the hash in the plan.
+resource "terraform_data" "console_hash" {
+  triggers_replace = one(random_password.console[*].bcrypt_hash)
+}
+
 data "cloudinit_config" "user_data" {
   gzip          = true
   base64_encode = true
 
-  # The template hashes the console password with bcrypt, which picks a new salt on every run.
-  # With a console account this part is only known at apply, so every plan reads it again.
-  # The vm does not mind: it ignores its user data once created, see below.
   part {
     filename     = "base.cfg"
     content_type = "text/cloud-config"
     content = templatefile("${path.module}/files/user_data.yaml.tpl", {
-      hostname         = var.name
-      console_user     = local.console_user
-      console_password = local.console_password
+      hostname     = var.name
+      console_user = local.console_user
+      console_hash = one(random_password.console[*].bcrypt_hash)
     })
   }
 
@@ -109,7 +125,9 @@ resource "openstack_compute_instance_v2" "vm" {
   # template should not do that to a running server.
   # block_device[0] is what the vm boots from: the image a second time, or the boot volume.
   # To rebuild on purpose: terraform apply -replace=<module address>.openstack_compute_instance_v2.vm
+  # The console password is the one part of the user data that is not ignored, see above.
   lifecycle {
-    ignore_changes = [user_data, image_id, key_pair, block_device[0].uuid]
+    ignore_changes       = [user_data, image_id, key_pair, block_device[0].uuid]
+    replace_triggered_by = [terraform_data.console_hash]
   }
 }

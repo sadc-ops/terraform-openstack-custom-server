@@ -65,23 +65,10 @@ variable "data_volume_ids" {
   default     = []
 }
 
-# A path rather than the password itself, so the password cannot be written in a .tf or .tfvars file.
-# Absolute, so the file cannot sit next to the .tf files and be committed with them.
-# Sensitive so that a password pasted here by mistake is not printed in the error.
-# 72 is the most bcrypt takes, and a browser console types through the keyboard layout.
-variable "console_password_file" {
-  description = "Absolute path of a file holding the password of the console account, or empty for no such account. Keep the file outside the repository, see the README"
-  type        = string
-  default     = ""
-  sensitive   = true
-
-  validation {
-    condition = var.console_password_file == "" || (
-      (startswith(var.console_password_file, "/") || startswith(var.console_password_file, "~/")) &&
-      can(regex("^[ -~]{20,72}$", trimspace(file(pathexpand(var.console_password_file)))))
-    )
-    error_message = "console_password_file must be an absolute path (or start with ~/) to a file outside the repository holding the console password: 20 to 72 printable ASCII characters. It takes the path of the file, not the password."
-  }
+variable "console_account" {
+  description = "Whether the vm gets an emergency account named console, for the OpenStack console. The module generates its password, see the README. Turning it on or off replaces the vm"
+  type        = bool
+  default     = false
 }
 
 variable "cloud_init_configurations" {

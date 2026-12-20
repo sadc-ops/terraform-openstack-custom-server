@@ -5,7 +5,13 @@ output "id" {
 
 output "console_user" {
   description = "Name of the console account, or null when there is none"
-  value       = local.console_enabled ? local.console_user : null
+  value       = var.console_account ? local.console_user : null
+}
+
+output "console_password" {
+  description = "Password of the console account, or null when there is none"
+  value       = one(random_password.console[*].result)
+  sensitive   = true
 }
 
 output "ip" {
